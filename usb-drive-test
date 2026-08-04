@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""
+USB / thumb drive legitimacy tester for macOS.
+
+Fills a removable drive with verifiable test data, reads it back, and reports
+whether the drive can actually store what it claims. Catches many counterfeit
+drives that lie about capacity.
+
+WARNING: This ERASES all data on the selected volume.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+MAGIC = b"USBTEST1"
+CHUNK_SIZE = 64 * 1024 * 1024  # 64 MiB per file
+MARKER_DIR = ".usb-drive-test"
+
+
+@dataclass
+class VolumeInfo:
+    name: str
+    mount_point: Path
+    device_id: str
+    declared_bytes: int
+    removable: bool
+    protocol: str
+
+
+def run(cmd: List[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def human_bytes(n: int) -> str:
+    units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    size = float(n)
+    for unit in units:
+        if size < 1024 or unit == units[-1]:
+            if unit == "B":
+                return f"{int(size)} {unit}"
+            return f"{size:.2f} {unit}"
+        size /= 1024
+    return f"{n} B"
+
+
+def parse_declared_size(text: str) -> Optional[int]:
+    text = text.strip().upper().replace(" ", "")
+    if not text:
+        return None
+    multipliers = {
+        "B": 1,
+        "KB": 1000,
+        "K": 1000,
+        "KIB": 1024,
+        "KI": 1024,
+        "MB": 1000**2,
+        "M": 1000**2,
+        "MIB": 1024**2,
+        "MI": 1024**2,
+        "GB": 1000**3,
+        "G": 1000**3,
+        "GIB": 1024**3,
+        "GI": 1024**3,
+        "TB": 1000**4,
+        "T": 1000**4,
+        "TIB": 1024**4,
+        "TI": 1024**4,
+    }
+    num = ""
+    suffix = ""
+    for ch in text:
+        if ch.isdigit() or ch == ".":
+            num += ch
+        else:
+            suffix += ch
+    if not num:
+        return None
+    value = float(num)
+    if suffix in multipliers:
+        return int(value * multipliers[suffix])
+    if suffix == "":
+        return int(value)
+    return None
+
+
+def list_external_volumes() -> List[VolumeInfo]:
+    proc = run(["diskutil", "list", "-plist", "external"])
+    if proc.returncode != 0:
+        return []
+
+    try:
+        listing = plistlib.loads(proc.stdout.encode())
+    except Exception:
+        return []
+
+    device_nodes = {d.get("DeviceIdentifier"): d for d in listing.get("AllDisksAndPartitions", [])}
+    volumes: List[VolumeInfo] = []
+
+    for disk in listing.get("AllDisksAndPartitions", []):
+        parts = disk.get("Partitions") or []
+        if not parts and disk.get("MountPoint"):
+            parts = [disk]
+        for part in parts:
+            mount = part.get("MountPoint")
+            if not mount:
+                continue
+            device_id = part.get("DeviceIdentifier") or disk.get("DeviceIdentifier") or "?"
+            info_proc = run(["diskutil", "info", "-plist", mount])
+            if info_proc.returncode != 0:
+                continue
+            try:
+                info = plistlib.loads(info_proc.stdout.encode())
+            except Exception:
+                continue
+            total = int(info.get("TotalSize") or info.get("VolumeTotalCapacity") or 0)
+            removable = bool(info.get("Removable") or info.get("External"))
+            protocol = str(info.get("BusProtocol") or info.get("Protocol") or "unknown")
+            name = str(info.get("VolumeName") or Path(mount).name)
+            volumes.append(
+                VolumeInfo(
+                    name=name,
+                    mount_point=Path(mount),
+                    device_id=device_id,
+                    declared_bytes=total,
+                    removable=removable,
+                    protocol=protocol,
+                )
+            )
+    return volumes
+
+
+def pick_volume(volumes: List[VolumeInfo], mount_arg: Optional[str]) -> VolumeInfo:
+    if mount_arg:
+        mount_path = Path(mount_arg).resolve()
+        for vol in volumes:
+            if vol.mount_point.resolve() == mount_path:
+                return vol
+        # Allow direct path even if not flagged external (user knows what they're doing)
+        info_proc = run(["diskutil", "info", "-plist", str(mount_path)])
+        if info_proc.returncode != 0:
+            sys.exit(f"Could not read volume info for {mount_path}")
+        info = plistlib.loads(info_proc.stdout.encode())
+        return VolumeInfo(
+            name=str(info.get("VolumeName") or mount_path.name),
+            mount_point=mount_path,
+            device_id=str(info.get("DeviceIdentifier") or "?"),
+            declared_bytes=int(info.get("TotalSize") or info.get("VolumeTotalCapacity") or 0),
+            removable=bool(info.get("Removable") or info.get("External")),
+            protocol=str(info.get("BusProtocol") or info.get("Protocol") or "unknown"),
+        )
+
+    if not volumes:
+        sys.exit(
+            "No external USB volumes found. Plug in the drive, wait for it to mount, then run again.\n"
+            "You can also pass --mount /Volumes/YourDrive"
+        )
+
+    print("\nExternal volumes:")
+    for i, vol in enumerate(volumes, start=1):
+        print(
+            f"  [{i}] {vol.name}  {vol.mount_point}  "
+            f"({human_bytes(vol.declared_bytes)}, {vol.device_id}, {vol.protocol})"
+        )
+    while True:
+        choice = input("\nSelect drive number: ").strip()
+        if choice.isdigit():
+            idx = int(choice) - 1
+            if 0 <= idx < len(volumes):
+                return volumes[idx]
+        print("Invalid selection.")
+
+
+def confirm_erase(vol: VolumeInfo) -> None:
+    print("\n*** THIS WILL ERASE ALL DATA ON THE DRIVE ***")
+    print(f"Volume: {vol.name}")
+    print(f"Path:   {vol.mount_point}")
+    print(f"Device: {vol.device_id}")
+    print(f"Listed size: {human_bytes(vol.declared_bytes)}")
+    typed = input(f"\nType the volume name exactly to continue: {vol.name}\n> ").strip()
+    if typed != vol.name:
+        sys.exit("Aborted — name did not match.")
+
+
+def chunk_payload(index: int, size: int) -> bytes:
+    seed = hashlib.sha256(f"usb-drive-test:{index}".encode()).digest()
+    out = bytearray()
+    while len(out) < size:
+        out.extend(seed)
+        seed = hashlib.sha256(seed).digest()
+    return bytes(out[:size])
+
+
+def write_chunk(path: Path, index: int, payload: bytes) -> None:
+    digest = hashlib.sha256(payload).digest()
+    header = MAGIC + index.to_bytes(8, "big") + len(payload).to_bytes(8, "big") + digest
+    with open(path, "wb") as f:
+        f.write(header)
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def read_and_verify_chunk(path: Path, index: int) -> Tuple[bool, str]:
+    data = path.read_bytes()
+    if len(data) < 28:
+        return False, "file too small"
+    magic, idx, size = data[:8], int.from_bytes(data[8:16], "big"), int.from_bytes(data[16:24], "big")
+    digest = data[24:56]
+    payload = data[56:]
+    if magic != MAGIC:
+        return False, "bad magic header"
+    if idx != index:
+        return False, f"index mismatch (expected {index}, got {idx})"
+    if size != len(payload):
+        return False, "size mismatch"
+    if hashlib.sha256(payload).digest() != digest:
+        return False, "checksum mismatch — data corrupted or fake capacity"
+    expected = chunk_payload(index, len(payload))
+    if payload != expected:
+        return False, "payload pattern mismatch — read back wrong data"
+    return True, "ok"
+
+
+def free_bytes(path: Path) -> int:
+    usage = shutil.disk_usage(path)
+    return usage.free
+
+
+def write_phase(test_dir: Path, target_bytes: Optional[int]) -> Dict:
+    test_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = test_dir / "manifest.json"
+    chunks: List[Dict] = []
+    index = 0
+    bytes_written = 0
+    started = time.time()
+    errors: List[str] = []
+
+    print("\n== WRITE PHASE ==")
+    while True:
+        if target_bytes is not None and bytes_written >= target_bytes:
+            break
+        remaining = free_bytes(test_dir)
+        if remaining < CHUNK_SIZE // 4:
+            break
+        this_chunk = CHUNK_SIZE
+        if target_bytes is not None:
+            this_chunk = min(this_chunk, target_bytes - bytes_written)
+        if this_chunk <= 0:
+            break
+
+        file_path = test_dir / f"chunk_{index:06d}.bin"
+        try:
+            payload = chunk_payload(index, this_chunk)
+            write_chunk(file_path, index, payload)
+            bytes_written += this_chunk
+            chunks.append({"index": index, "file": file_path.name, "bytes": this_chunk})
+            index += 1
+            elapsed = max(time.time() - started, 0.001)
+            rate = bytes_written / elapsed
+            print(
+                f"\r  Written {human_bytes(bytes_written)} in {index} chunks "
+                f"({human_bytes(int(rate))}/s)   ",
+                end="",
+                flush=True,
+            )
+        except OSError as e:
+            errors.append(f"write failed at chunk {index}: {e}")
+            print(f"\n  Write stopped at {human_bytes(bytes_written)}: {e}")
+            break
+
+    print()
+    manifest = {
+        "version": 1,
+        "bytes_written": bytes_written,
+        "chunk_count": len(chunks),
+        "chunks": chunks,
+        "errors": errors,
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    return manifest
+
+
+def verify_phase(test_dir: Path, manifest: Dict) -> Dict:
+    print("\n== VERIFY PHASE ==")
+    ok = 0
+    bad = 0
+    started = time.time()
+    for entry in manifest.get("chunks", []):
+        path = test_dir / entry["file"]
+        index = entry["index"]
+        if not path.exists():
+            bad += 1
+            print(f"  MISSING chunk {index}")
+            continue
+        good, reason = read_and_verify_chunk(path, index)
+        if good:
+            ok += 1
+        else:
+            bad += 1
+            print(f"  FAIL chunk {index}: {reason}")
+        done = ok + bad
+        total = len(manifest.get("chunks", []))
+        print(f"\r  Verified {done}/{total} chunks ({ok} ok, {bad} bad)   ", end="", flush=True)
+    print()
+    elapsed = max(time.time() - started, 0.001)
+    return {"ok": ok, "bad": bad, "seconds": elapsed}
+
+
+def cleanup(test_dir: Path, keep: bool) -> None:
+    if keep:
+        print(f"\nTest files kept at {test_dir}")
+        return
+    print("\nCleaning up test files…")
+    shutil.rmtree(test_dir, ignore_errors=True)
+
+
+def verdict(vol: VolumeInfo, manifest: Dict, verify: Dict, expected_bytes: Optional[int]) -> None:
+    written = int(manifest.get("bytes_written") or 0)
+    declared = vol.declared_bytes
+    bad = int(verify.get("bad") or 0)
+    write_errors = manifest.get("errors") or []
+
+    print("\n" + "=" * 60)
+    print("RESULT")
+    print("=" * 60)
+    print(f"Drive label:     {vol.name}")
+    print(f"Listed size:     {human_bytes(declared)} ({declared:,} bytes)")
+    print(f"Actually filled: {human_bytes(written)} ({written:,} bytes)")
+    if expected_bytes:
+        print(f"You expected:    {human_bytes(expected_bytes)} ({expected_bytes:,} bytes)")
+    print(f"Chunks verified: {verify.get('ok')} ok, {bad} failed")
+
+    usable_pct = (written / declared * 100) if declared else 0
+    print(f"Usable vs listed: {usable_pct:.1f}%")
+
+    if bad > 0 or write_errors:
+        print("\nVERDICT: FAIL — data could not be trusted.")
+        print("This drive is likely counterfeit, failing, or dangerously unreliable.")
+        if write_errors:
+            print("Write errors:")
+            for err in write_errors:
+                print(f"  - {err}")
+        return
+
+    if expected_bytes and written + CHUNK_SIZE < expected_bytes * 0.98:
+        print("\nVERDICT: FAIL — could not fill to the size you expected.")
+        print("Advertised capacity is probably a lie.")
+        return
+
+    if declared and written < declared * 0.95:
+        print("\nVERDICT: FAIL — drive reported a large size but stopped accepting data early.")
+        print("Classic sign of a fake / overstated USB drive.")
+        return
+
+    print("\nVERDICT: PASS — drive accepted a full fill and every byte verified.")
+    print("It behaved like a legitimate drive at the capacity we could test.")
+    print("(No home test proves perfection forever, but this is a strong check.)")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Fill a USB thumb drive with test data and verify read-back (macOS)."
+    )
+    parser.add_argument("--mount", help="Mounted volume path, e.g. /Volumes/MYUSB")
+    parser.add_argument(
+        "--size",
+        help="Expected drive size for comparison (e.g. 64GB, 128GiB, 50000MB)",
+    )
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Only fill ~1 GiB instead of the whole drive (fast smoke test)",
+    )
+    parser.add_argument(
+        "--keep-files",
+        action="store_true",
+        help="Leave test files on the drive after verification",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Skip interactive volume picker (requires --mount)",
+    )
+    args = parser.parse_args()
+
+    volumes = list_external_volumes()
+    vol = pick_volume(volumes, args.mount)
+    if not args.yes:
+        confirm_erase(vol)
+
+    expected = parse_declared_size(args.size) if args.size else None
+    target = 1024**3 if args.quick else expected
+
+    test_dir = vol.mount_point / MARKER_DIR
+    print(f"\nTesting {vol.mount_point} …")
+    manifest = write_phase(test_dir, target)
+    verify = verify_phase(test_dir, manifest)
+    verdict(vol, manifest, verify, expected)
+    cleanup(test_dir, args.keep_files)
+
+
+if __name__ == "__main__":
+    main()
